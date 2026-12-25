@@ -99,6 +99,7 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: true
           tag_name: staff-build-${{ github.run_number }}
           name: BMP Staff App - build ${{ github.run_number }}
           files: BMP-Staff-App.apk
