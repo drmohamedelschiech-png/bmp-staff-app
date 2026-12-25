@@ -1,12 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 void bmpMain() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -119,6 +122,8 @@ String errAr(Object e) {
   switch (m) {
     case 'not_found':
       return 'مفيش حساب بالرقم ده.';
+    case 'bad_status':
+      return 'حالة الطلب غير صحيحة.';
     case 'bad_password':
       return 'كلمة السر غلط.';
     case 'inactive':
@@ -979,14 +984,15 @@ class _HomeShellState extends State<HomeShell> {
     final List<Widget> tabs = owner
         ? <Widget>[
             const OwnerHomeTab(),
+            const OwnerOrdersTab(),
             const OwnerStaffTab(),
             const OwnerAttendanceTab(),
             const OwnerQuizTab(),
             const PerformanceTab(),
           ]
         : <Widget>[
+            const StaffOrdersTab(),
             const StaffTasksTab(),
-            const MyProfileTab(),
             const StaffAttendanceTab(),
             const MyLeavesTab(),
             const StaffQuizTab(),
@@ -995,14 +1001,26 @@ class _HomeShellState extends State<HomeShell> {
     final List<NavigationDestination> dest = owner
         ? const <NavigationDestination>[
             NavigationDestination(icon: Icon(Icons.dashboard_outlined), selectedIcon: Icon(Icons.dashboard), label: 'الرئيسية'),
+            NavigationDestination(icon: Icon(Icons.receipt_long_outlined), selectedIcon: Icon(Icons.receipt_long), label: 'الطلبات'),
             NavigationDestination(icon: Icon(Icons.groups_outlined), selectedIcon: Icon(Icons.groups), label: 'الموظفين'),
             NavigationDestination(icon: Icon(Icons.fingerprint), selectedIcon: Icon(Icons.fingerprint), label: 'الحضور'),
             NavigationDestination(icon: Icon(Icons.quiz_outlined), selectedIcon: Icon(Icons.quiz), label: 'الاختبارات'),
             NavigationDestination(icon: Icon(Icons.insights_outlined), selectedIcon: Icon(Icons.insights), label: 'الأداء'),
           ]
-        : const <NavigationDestination>[
-            NavigationDestination(icon: Icon(Icons.checklist_outlined), selectedIcon: Icon(Icons.checklist), label: 'مهامي'),
-            NavigationDestination(icon: Icon(Icons.badge_outlined), selectedIcon: Icon(Icons.badge), label: 'ملفي'),
+        : <NavigationDestination>[
+            NavigationDestination(
+              icon: ValueListenableBuilder<int>(
+                valueListenable: kOrdersBadge,
+                builder: (BuildContext c, int n, Widget? w) => Badge(
+                  isLabelVisible: n > 0,
+                  label: Text('$n'),
+                  child: const Icon(Icons.receipt_long_outlined),
+                ),
+              ),
+              selectedIcon: const Icon(Icons.receipt_long),
+              label: 'الطلبات',
+            ),
+            const NavigationDestination(icon: Icon(Icons.checklist_outlined), selectedIcon: Icon(Icons.checklist), label: 'مهامي'),
             NavigationDestination(icon: Icon(Icons.fingerprint), selectedIcon: Icon(Icons.fingerprint), label: 'حضور'),
             NavigationDestination(icon: Icon(Icons.event_note_outlined), selectedIcon: Icon(Icons.event_note), label: 'إجازات'),
             NavigationDestination(icon: Icon(Icons.quiz_outlined), selectedIcon: Icon(Icons.quiz), label: 'اختبارات'),
@@ -1026,6 +1044,14 @@ class _HomeShellState extends State<HomeShell> {
           ],
         ),
         actions: <Widget>[
+          if (!owner)
+            IconButton(
+              onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+                builder: (_) => const _MyProfileScreen(),
+              )),
+              icon: const Icon(Icons.badge_outlined),
+              tooltip: 'ملفي',
+            ),
           IconButton(onPressed: _logout, icon: const Icon(Icons.logout), tooltip: 'خروج'),
         ],
       ),
@@ -6220,4 +6246,679 @@ class _StaffTasksTabState extends State<StaffTasksTab> {
       ),
     );
   }
+}
+
+// ============================================================
+// customer orders (bridge with the customer app)
+// ============================================================
+final ValueNotifier<int> kOrdersBadge = ValueNotifier<int>(0);
+
+String orderStatusAr(String s) {
+  switch (s) {
+    case 'pending':
+      return 'طلب جديد';
+    case 'confirmed':
+      return 'تم التأكيد';
+    case 'preparing':
+      return 'قيد التجهيز';
+    case 'ready':
+      return 'اتجهز';
+    case 'out_for_delivery':
+      return 'خرج مع المندوب';
+    case 'completed':
+      return 'تم التسليم';
+    case 'cancelled':
+      return 'ملغي';
+    default:
+      return s.isEmpty ? 'غير محدد' : s;
+  }
+}
+
+Color orderStatusColor(String s) {
+  switch (s) {
+    case 'completed':
+      return kGreen;
+    case 'cancelled':
+      return kRed;
+    case 'pending':
+      return const Color(0xFFC18A2D);
+    default:
+      return const Color(0xFF246B9E);
+  }
+}
+
+String payAr(String s) => s == 'electronic' ? 'دفع إلكتروني' : 'كاش عند الاستلام';
+String fulfilAr(String s) => s == 'pickup' ? 'استلام من الفرع' : 'توصيل للمنزل';
+String moneyAr(dynamic v) {
+  final double d = v is num ? v.toDouble() : double.tryParse(v.toString()) ?? 0;
+  final bool whole = d == d.roundToDouble();
+  return (whole ? d.toStringAsFixed(0) : d.toStringAsFixed(2)) + ' ج.م';
+}
+
+String orderTimeAr(dynamic iso) {
+  if (iso == null) return '';
+  final DateTime? d = DateTime.tryParse(iso.toString());
+  if (d == null) return '';
+  final DateTime l = d.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${two(l.day)}/${two(l.month)} - ${two(l.hour)}:${two(l.minute)}';
+}
+
+String? nextOrderStatus(String s) {
+  switch (s) {
+    case 'pending':
+    case 'confirmed':
+      return 'preparing';
+    case 'preparing':
+      return 'ready';
+    case 'ready':
+      return 'out_for_delivery';
+    case 'out_for_delivery':
+      return 'completed';
+    default:
+      return null;
+  }
+}
+
+String nextOrderLabel(String? s) {
+  switch (s) {
+    case 'preparing':
+      return 'قيد التجهيز';
+    case 'ready':
+      return 'اتجهز';
+    case 'out_for_delivery':
+      return 'خرج مع المندوب';
+    case 'completed':
+      return 'تم التسليم';
+    default:
+      return '';
+  }
+}
+
+Future<void> callPhone(BuildContext context, String phone) async {
+  try {
+    final bool ok = await launchUrl(Uri(scheme: 'tel', path: phone));
+    if (!ok && context.mounted) showMsg(context, 'مش قادر يفتح الاتصال.');
+  } catch (_) {
+    if (context.mounted) showMsg(context, 'مش قادر يفتح الاتصال.');
+  }
+}
+
+Future<void> whatsappPhone(BuildContext context, String phone) async {
+  String p = phone.replaceAll(RegExp(r'[^0-9]'), '');
+  if (p.startsWith('0')) {
+    p = '20' + p.substring(1);
+  }
+  try {
+    final bool ok = await launchUrl(Uri.parse('https://wa.me/$p'), mode: LaunchMode.externalApplication);
+    if (!ok && context.mounted) showMsg(context, 'مش قادر يفتح واتساب.');
+  } catch (_) {
+    if (context.mounted) showMsg(context, 'مش قادر يفتح واتساب.');
+  }
+}
+
+class OrderCardBox extends StatelessWidget {
+  const OrderCardBox({super.key, required this.o, this.showBranch = false, this.footer});
+  final Map<String, dynamic> o;
+  final bool showBranch;
+  final Widget? footer;
+
+  @override
+  Widget build(BuildContext context) {
+    final String status = (o['status'] ?? '').toString();
+    final List<dynamic> items = (o['items'] as List<dynamic>?) ?? const <dynamic>[];
+    final String phone = (o['customer_phone'] ?? '').toString();
+    final String name = (o['customer_name'] ?? '').toString();
+    final String address = (o['delivery_address'] ?? '').toString();
+    final String notes = (o['notes'] ?? '').toString();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: CardBox(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: orderStatusColor(status).withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: Text(orderStatusAr(status),
+                      style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: orderStatusColor(status))),
+                ),
+                const SizedBox(width: 8),
+                Text('طلب #${o['order_number']}',
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kNavy)),
+                const Spacer(),
+                Text(orderTimeAr(o['created_at']), style: const TextStyle(fontSize: 11, color: kGrey)),
+              ],
+            ),
+            if (showBranch) ...<Widget>[
+              const SizedBox(height: 6),
+              Text('فرع ${o['branch_name'] ?? ''}', style: const TextStyle(fontSize: 12, color: kGrey, fontWeight: FontWeight.w700)),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: <Widget>[
+                const Icon(Icons.person_outline, size: 16, color: kNavy),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(name.isEmpty ? 'عميل' : name,
+                      style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: kNavy)),
+                ),
+              ],
+            ),
+            if (phone.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              Row(
+                children: <Widget>[
+                  const Icon(Icons.phone_outlined, size: 16, color: kGrey),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(phone, style: const TextStyle(fontSize: 13, color: kNavy))),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => callPhone(context, phone),
+                    icon: const Icon(Icons.call, size: 18, color: kGreen),
+                    tooltip: 'اتصال',
+                  ),
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => whatsappPhone(context, phone),
+                    icon: const Icon(Icons.chat, size: 18, color: Color(0xFF25D366)),
+                    tooltip: 'واتساب',
+                  ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 8),
+            ...items.map((dynamic it) {
+              final Map<String, dynamic> m = (it as Map).cast<String, dynamic>();
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: Row(
+                  children: <Widget>[
+                    Text('×${(m['quantity'] is num && (m['quantity'] as num) % 1 == 0) ? (m['quantity'] as num).toInt() : m['quantity']}',
+                        style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kGold)),
+                    const SizedBox(width: 8),
+                    Expanded(child: Text((m['name'] ?? '').toString(), style: const TextStyle(fontSize: 13, color: kNavy))),
+                    Text(moneyAr(m['line_total']), style: const TextStyle(fontSize: 12.5, color: kGrey)),
+                  ],
+                ),
+              );
+            }),
+            const Divider(height: 18),
+            Row(
+              children: <Widget>[
+                Text('الإجمالي', style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kNavy)),
+                const Spacer(),
+                Text(moneyAr(o['total']),
+                    style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w900, color: kNavy)),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: <Widget>[
+                _chip(Icons.local_shipping_outlined, fulfilAr((o['fulfillment'] ?? '').toString())),
+                _chip(Icons.payments_outlined, payAr((o['payment_method'] ?? '').toString())),
+              ],
+            ),
+            if (address.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 8),
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(Icons.location_on_outlined, size: 16, color: kGrey),
+                  const SizedBox(width: 6),
+                  Expanded(child: Text(address, style: const TextStyle(fontSize: 12.5, color: kNavy))),
+                ],
+              ),
+            ],
+            if (notes.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 6),
+              Text('ملاحظة العميل: $notes', style: const TextStyle(fontSize: 12, color: kGrey)),
+            ],
+            if (footer != null) ...<Widget>[const SizedBox(height: 10), footer!],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _chip(IconData icon, String text) => Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        decoration: BoxDecoration(color: kBeige, borderRadius: BorderRadius.circular(8)),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            Icon(icon, size: 13, color: kNavy),
+            const SizedBox(width: 4),
+            Text(text, style: const TextStyle(fontSize: 11.5, color: kNavy, fontWeight: FontWeight.w700)),
+          ],
+        ),
+      );
+}
+
+class _OrdersEmpty extends StatelessWidget {
+  const _OrdersEmpty(this.text);
+  final String text;
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.symmetric(vertical: 40),
+        child: Column(
+          children: <Widget>[
+            const Icon(Icons.receipt_long_outlined, size: 46, color: kLine),
+            const SizedBox(height: 10),
+            Text(text, textAlign: TextAlign.center, style: const TextStyle(color: kGrey, fontSize: 13)),
+          ],
+        ),
+      );
+}
+
+class _FilterChips extends StatelessWidget {
+  const _FilterChips({required this.value, required this.onChanged, required this.options});
+  final String value;
+  final ValueChanged<String> onChanged;
+  final List<List<String>> options;
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: options.map((List<String> o) {
+            final bool sel = value == o[0];
+            return Padding(
+              padding: const EdgeInsets.only(left: 8),
+              child: ChoiceChip(
+                label: Text(o[1], style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: sel ? Colors.white : kNavy)),
+                selected: sel,
+                selectedColor: kNavy,
+                backgroundColor: Colors.white,
+                side: const BorderSide(color: kLine),
+                onSelected: (_) => onChanged(o[0]),
+              ),
+            );
+          }).toList(),
+        ),
+      );
+}
+
+// ---------------------------------------------------------------- staff tab
+class StaffOrdersTab extends StatefulWidget {
+  const StaffOrdersTab({super.key});
+  @override
+  State<StaffOrdersTab> createState() => _StaffOrdersTabState();
+}
+
+class _StaffOrdersTabState extends State<StaffOrdersTab> with WidgetsBindingObserver {
+  bool loading = true;
+  String? error;
+  List<Map<String, dynamic>> orders = <Map<String, dynamic>>[];
+  int newCount = 0;
+  String filter = 'active';
+  Timer? timer;
+  final AudioPlayer player = AudioPlayer();
+  int lastSeenNew = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _load();
+    timer = Timer.periodic(const Duration(seconds: 20), (_) => _poll());
+  }
+
+  @override
+  void dispose() {
+    timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    player.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _poll();
+      _load();
+    }
+  }
+
+  Future<void> _load() async {
+    try {
+      final Map<String, dynamic> r = await Api.rpc('staff_orders_list', <String, dynamic>{
+        'p_token': AppSession.token,
+        'p_limit': 80,
+      });
+      if (!mounted) return;
+      final List<dynamic> raw = (r['orders'] as List<dynamic>?) ?? const <dynamic>[];
+      final int n = (r['new_count'] as num?)?.toInt() ?? 0;
+      setState(() {
+        orders = raw.map((dynamic e) => (e as Map).cast<String, dynamic>()).toList();
+        newCount = n;
+        lastSeenNew = n;
+        loading = false;
+        error = null;
+      });
+      kOrdersBadge.value = n;
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        error = errAr(e);
+      });
+    }
+  }
+
+  Future<void> _poll() async {
+    if (AppSession.token == null) return;
+    try {
+      final Map<String, dynamic> r = await Api.rpc('staff_orders_new_count', <String, dynamic>{
+        'p_token': AppSession.token,
+      });
+      final int n = (r['new_count'] as num?)?.toInt() ?? 0;
+      kOrdersBadge.value = n;
+      if (n > lastSeenNew) {
+        _ping();
+        if (mounted) showMsg(context, 'وصل طلب جديد 🛎️');
+      }
+      lastSeenNew = n;
+      if (n != newCount) {
+        if (mounted) setState(() => newCount = n);
+        await _load();
+      }
+    } catch (_) {
+      // silent: a poll failure must never disturb the screen
+    }
+  }
+
+  Future<void> _ping() async {
+    HapticFeedback.heavyImpact();
+    try {
+      await player.play(AssetSource('alert.wav'));
+    } catch (_) {
+      try {
+        await SystemSound.play(SystemSoundType.alert);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _setStatus(Map<String, dynamic> o, String status) async {
+    try {
+      final Map<String, dynamic> r = await Api.rpc('staff_order_set_status', <String, dynamic>{
+        'p_token': AppSession.token,
+        'p_order_id': o['id'],
+        'p_status': status,
+      });
+      if (r['ok'] != true) {
+        if (mounted) showMsg(context, errAr(ApiException((r['error'] ?? 'error').toString())));
+        return;
+      }
+      if (mounted) showMsg(context, 'تم تحديث الطلب: ${orderStatusAr(status)}');
+      await _load();
+    } catch (e) {
+      if (mounted) showMsg(context, errAr(e));
+    }
+  }
+
+  List<Map<String, dynamic>> get _shown {
+    switch (filter) {
+      case 'new':
+        return orders.where((Map<String, dynamic> o) => o['status'] == 'pending').toList();
+      case 'active':
+        return orders
+            .where((Map<String, dynamic> o) =>
+                <String>['pending', 'confirmed', 'preparing', 'ready', 'out_for_delivery'].contains(o['status']))
+            .toList();
+      case 'done':
+        return orders
+            .where((Map<String, dynamic> o) => <String>['completed', 'cancelled'].contains(o['status']))
+            .toList();
+      default:
+        return orders;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Expanded(
+                child: Text('طلبات الفرع',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: kNavy)),
+              ),
+              if (newCount > 0)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(color: kRed, borderRadius: BorderRadius.circular(20)),
+                  child: Text('$newCount جديد',
+                      style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w800)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _FilterChips(
+            value: filter,
+            onChanged: (String v) => setState(() => filter = v),
+            options: const <List<String>>[
+              <String>['active', 'الشغال'],
+              <String>['new', 'الجديد'],
+              <String>['done', 'المنتهي'],
+              <String>['all', 'الكل'],
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (loading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 40),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (error != null)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 30),
+              child: Column(
+                children: <Widget>[
+                  Text(error!, textAlign: TextAlign.center, style: const TextStyle(color: kRed)),
+                  const SizedBox(height: 10),
+                  OutlinedButton(onPressed: _load, child: const Text('جرّب تاني')),
+                ],
+              ),
+            )
+          else if (_shown.isEmpty)
+            const _OrdersEmpty('مفيش طلبات هنا دلوقتي.')
+          else
+            ..._shown.map((Map<String, dynamic> o) {
+              final String? nx = nextOrderStatus((o['status'] ?? '').toString());
+              return OrderCardBox(
+                o: o,
+                footer: nx == null
+                    ? null
+                    : Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: FilledButton.icon(
+                              style: FilledButton.styleFrom(backgroundColor: kNavy),
+                              onPressed: () => _setStatus(o, nx),
+                              icon: const Icon(Icons.arrow_forward, size: 18),
+                              label: Text('علّمه ${nextOrderLabel(nx)}'),
+                            ),
+                          ),
+                        ],
+                      ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------- owner tab
+class OwnerOrdersTab extends StatefulWidget {
+  const OwnerOrdersTab({super.key});
+  @override
+  State<OwnerOrdersTab> createState() => _OwnerOrdersTabState();
+}
+
+class _OwnerOrdersTabState extends State<OwnerOrdersTab> {
+  bool loading = true;
+  String? error;
+  List<Map<String, dynamic>> orders = <Map<String, dynamic>>[];
+  String branch = '';
+  String status = '';
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      loading = true;
+      error = null;
+    });
+    try {
+      final Map<String, dynamic> r = await Api.rpc('owner_orders_list', <String, dynamic>{
+        'p_token': AppSession.token,
+        'p_branch': branch.isEmpty ? null : branch,
+        'p_status': status.isEmpty ? null : status,
+        'p_limit': 120,
+      });
+      if (!mounted) return;
+      final List<dynamic> raw = (r['orders'] as List<dynamic>?) ?? const <dynamic>[];
+      setState(() {
+        orders = raw.map((dynamic e) => (e as Map).cast<String, dynamic>()).toList();
+        loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        loading = false;
+        error = errAr(e);
+      });
+    }
+  }
+
+  Future<void> _setStatus(Map<String, dynamic> o, String st) async {
+    try {
+      final Map<String, dynamic> r = await Api.rpc('owner_order_set_status', <String, dynamic>{
+        'p_token': AppSession.token,
+        'p_order_id': o['id'],
+        'p_status': st,
+      });
+      if (r['ok'] != true) {
+        if (mounted) showMsg(context, errAr(ApiException((r['error'] ?? 'error').toString())));
+        return;
+      }
+      await _load();
+    } catch (e) {
+      if (mounted) showMsg(context, errAr(e));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RefreshIndicator(
+      onRefresh: _load,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 24),
+        children: <Widget>[
+          const Text('طلبات العملاء', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w900, color: kNavy)),
+          const SizedBox(height: 10),
+          _FilterChips(
+            value: branch,
+            onChanged: (String v) {
+              branch = v;
+              _load();
+            },
+            options: const <List<String>>[
+              <String>['', 'الفرعين'],
+              <String>['khosro', 'خسرو'],
+              <String>['haidar', 'حيدر'],
+            ],
+          ),
+          const SizedBox(height: 8),
+          _FilterChips(
+            value: status,
+            onChanged: (String v) {
+              status = v;
+              _load();
+            },
+            options: const <List<String>>[
+              <String>['', 'كل الحالات'],
+              <String>['pending', 'جديد'],
+              <String>['preparing', 'قيد التجهيز'],
+              <String>['ready', 'اتجهز'],
+              <String>['out_for_delivery', 'مع المندوب'],
+              <String>['completed', 'تم التسليم'],
+              <String>['cancelled', 'ملغي'],
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (loading)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 40),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (error != null)
+            Text(error!, textAlign: TextAlign.center, style: const TextStyle(color: kRed))
+          else if (orders.isEmpty)
+            const _OrdersEmpty('مفيش طلبات بالفلتر ده.')
+          else
+            ...orders.map((Map<String, dynamic> o) => OrderCardBox(
+                  o: o,
+                  showBranch: true,
+                  footer: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: PopupMenuButton<String>(
+                      onSelected: (String v) => _setStatus(o, v),
+                      itemBuilder: (BuildContext ctx) => const <PopupMenuEntry<String>>[
+                        PopupMenuItem<String>(value: 'confirmed', child: Text('تم التأكيد')),
+                        PopupMenuItem<String>(value: 'preparing', child: Text('قيد التجهيز')),
+                        PopupMenuItem<String>(value: 'ready', child: Text('اتجهز')),
+                        PopupMenuItem<String>(value: 'out_for_delivery', child: Text('خرج مع المندوب')),
+                        PopupMenuItem<String>(value: 'completed', child: Text('تم التسليم')),
+                        PopupMenuItem<String>(value: 'cancelled', child: Text('إلغاء الطلب')),
+                      ],
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: kBeige,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: kLine),
+                        ),
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: <Widget>[
+                            Icon(Icons.tune, size: 16, color: kNavy),
+                            SizedBox(width: 6),
+                            Text('تغيير الحالة', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w800, color: kNavy)),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                )),
+        ],
+      ),
+    );
+  }
+}
+
+
+class _MyProfileScreen extends StatelessWidget {
+  const _MyProfileScreen();
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('ملفي')),
+        body: const MyProfileTab(),
+      );
 }
