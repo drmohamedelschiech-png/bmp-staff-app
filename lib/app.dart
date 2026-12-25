@@ -2,17 +2,21 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 void bmpMain() {
   WidgetsFlutterBinding.ensureInitialized();
+  StaffPush.start();
   runApp(const BmpStaffApp());
 }
 
@@ -519,6 +523,7 @@ class _LoginScreenState extends State<LoginScreen> {
       AppSession.token = (r['token'] ?? '').toString();
       AppSession.me = asMap(r['profile']);
       await AppSession.save();
+      StaffPush.register();
       if (!mounted) return;
       if (AppSession.me!['must_change'] == true) {
         _go(const ChangePasswordScreen(firstRun: true));
@@ -650,6 +655,7 @@ class _SetupOwnerScreenState extends State<SetupOwnerScreen> {
       AppSession.token = (r['token'] ?? '').toString();
       AppSession.me = asMap(r['profile']);
       await AppSession.save();
+      StaffPush.register();
       if (!mounted) return;
       Navigator.of(context).pushAndRemoveUntil(
         MaterialPageRoute<void>(builder: (_) => const HomeShell()),
@@ -747,6 +753,7 @@ class _ChangePasswordScreenState extends State<ChangePasswordScreen> {
       }
       AppSession.me = asMap(<String, dynamic>{...?AppSession.me, 'must_change': false});
       await AppSession.save();
+      StaffPush.register();
       if (!mounted) return;
       Navigator.of(context).pushAndRemoveUntil(
         MaterialPageRoute<void>(builder: (_) => const HomeShell()),
@@ -1044,6 +1051,13 @@ class _HomeShellState extends State<HomeShell> {
           ],
         ),
         actions: <Widget>[
+          IconButton(
+            onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
+              builder: (_) => const CardScanScreen(),
+            )),
+            icon: const Icon(Icons.qr_code_scanner),
+            tooltip: 'مسح كارت',
+          ),
           if (!owner)
             IconButton(
               onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
@@ -6567,11 +6581,17 @@ class _StaffOrdersTabState extends State<StaffOrdersTab> with WidgetsBindingObse
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _load();
+    kOrdersPing.addListener(_onPing);
     timer = Timer.periodic(const Duration(seconds: 20), (_) => _poll());
+  }
+
+  void _onPing() {
+    _load();
   }
 
   @override
   void dispose() {
+    kOrdersPing.removeListener(_onPing);
     timer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     player.dispose();
@@ -6920,5 +6940,384 @@ class _MyProfileScreen extends StatelessWidget {
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(title: const Text('ملفي')),
         body: const MyProfileTab(),
+      );
+}
+
+
+// ============================================================
+// push notifications (Firebase Cloud Messaging, shared project
+// with the customer app: bmp-pharmacies)
+// ============================================================
+final ValueNotifier<int> kOrdersPing = ValueNotifier<int>(0);
+final AudioPlayer _pushPlayer = AudioPlayer();
+
+Future<void> bmpOrderPing() async {
+  try {
+    HapticFeedback.heavyImpact();
+  } catch (_) {}
+  try {
+    await _pushPlayer.play(AssetSource('alert.wav'));
+  } catch (_) {
+    try {
+      await SystemSound.play(SystemSoundType.alert);
+    } catch (_) {}
+  }
+}
+
+class StaffPush {
+  static bool _started = false;
+
+  static Future<void> start() async {
+    if (_started) return;
+    _started = true;
+    try {
+      await Firebase.initializeApp();
+    } catch (_) {
+      return; // no config / no play services: the app still works
+    }
+    try {
+      await FirebaseMessaging.instance.requestPermission(alert: true, badge: true, sound: true);
+    } catch (_) {}
+    try {
+      FirebaseMessaging.onMessage.listen((RemoteMessage m) {
+        bmpOrderPing();
+        kOrdersPing.value = kOrdersPing.value + 1;
+      });
+      FirebaseMessaging.instance.onTokenRefresh.listen((String _) => register());
+    } catch (_) {}
+    await register();
+  }
+
+  static Future<void> register() async {
+    if (AppSession.token == null) return;
+    try {
+      final String? t = await FirebaseMessaging.instance.getToken();
+      if (t == null || t.isEmpty) return;
+      await Api.rpc('staff_register_device_token', <String, dynamic>{
+        'p_token': AppSession.token,
+        'p_fcm': t,
+        'p_platform': 'android',
+      });
+    } catch (_) {}
+  }
+}
+
+// ============================================================
+// club card scanner (barcode payload = member number, BMP00000001)
+// ============================================================
+class CardScanScreen extends StatefulWidget {
+  const CardScanScreen({super.key});
+  @override
+  State<CardScanScreen> createState() => _CardScanScreenState();
+}
+
+class _CardScanScreenState extends State<CardScanScreen> {
+  final MobileScannerController controller = MobileScannerController();
+  bool busy = false;
+  String? note;
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _onCode(String code) async {
+    if (busy) return;
+    final String v = code.trim();
+    if (v.isEmpty) return;
+    setState(() {
+      busy = true;
+      note = null;
+    });
+    try {
+      await controller.stop();
+    } catch (_) {}
+    await _lookup(v);
+  }
+
+  Future<void> _lookup(String code) async {
+    try {
+      final Map<String, dynamic> r = await Api.rpc('staff_customer_lookup', <String, dynamic>{
+        'p_token': AppSession.token,
+        'p_code': code,
+      });
+      if (!mounted) return;
+      if (r['ok'] != true) {
+        setState(() {
+          busy = false;
+          note = r['error'] == 'empty' ? 'اكتب رقم الكارت.' : 'مفيش كارت بالرقم ده: $code';
+        });
+        try {
+          await controller.start();
+        } catch (_) {}
+        return;
+      }
+      await Navigator.of(context).push(MaterialPageRoute<void>(
+        builder: (_) => CustomerFileScreen(data: r),
+      ));
+      if (!mounted) return;
+      setState(() => busy = false);
+      try {
+        await controller.start();
+      } catch (_) {}
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        busy = false;
+        note = errAr(e);
+      });
+      try {
+        await controller.start();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _manual() async {
+    final TextEditingController c = TextEditingController();
+    final String? v = await showDialog<String>(
+      context: context,
+      builder: (BuildContext ctx) => AlertDialog(
+        title: const Text('رقم الكارت'),
+        content: TextField(
+          controller: c,
+          autofocus: true,
+          textDirection: TextDirection.ltr,
+          decoration: const InputDecoration(hintText: 'BMP00000001'),
+        ),
+        actions: <Widget>[
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+          TextButton(onPressed: () => Navigator.pop(ctx, c.text.trim()), child: const Text('بحث')),
+        ],
+      ),
+    );
+    if (v == null || v.isEmpty) return;
+    setState(() => busy = true);
+    try {
+      await controller.stop();
+    } catch (_) {}
+    await _lookup(v);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: kNavy,
+      appBar: AppBar(
+        title: const Text('مسح كارت العميل'),
+        actions: <Widget>[
+          IconButton(onPressed: _manual, icon: const Icon(Icons.keyboard), tooltip: 'إدخال الرقم'),
+        ],
+      ),
+      body: Stack(
+        children: <Widget>[
+          MobileScanner(
+            controller: controller,
+            onDetect: (BarcodeCapture capture) {
+              for (final Barcode b in capture.barcodes) {
+                final String? v = b.rawValue;
+                if (v != null && v.trim().isNotEmpty) {
+                  _onCode(v);
+                  break;
+                }
+              }
+            },
+          ),
+          IgnorePointer(
+            child: Center(
+              child: Container(
+                width: 260,
+                height: 170,
+                decoration: BoxDecoration(
+                  border: Border.all(color: kGold, width: 3),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+              ),
+            ),
+          ),
+          Positioned(
+            left: 16,
+            right: 16,
+            bottom: 24,
+            child: Column(
+              children: <Widget>[
+                if (busy)
+                  const Padding(
+                    padding: EdgeInsets.only(bottom: 10),
+                    child: CircularProgressIndicator(color: kGold),
+                  ),
+                if (note != null)
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Text(note!, textAlign: TextAlign.center, style: const TextStyle(color: kRed)),
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.55),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const Text(
+                      'وجّه الكاميرا على الباركود اللي على ضهر الكارت.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Colors.white, fontSize: 13),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class CustomerFileScreen extends StatelessWidget {
+  const CustomerFileScreen({super.key, required this.data});
+  final Map<String, dynamic> data;
+
+  @override
+  Widget build(BuildContext context) {
+    final Map<String, dynamic> c = (data['customer'] as Map?)?.cast<String, dynamic>() ?? <String, dynamic>{};
+    final List<dynamic> orders = (data['orders'] as List<dynamic>?) ?? const <dynamic>[];
+    final List<dynamic> scripts = (data['prescriptions'] as List<dynamic>?) ?? const <dynamic>[];
+    final String phone = (c['phone'] ?? '').toString();
+    final String tier = (c['tier'] ?? '').toString();
+    final String card = (c['card_number'] ?? '').toString();
+    final String meds = (c['monthly_medicines'] ?? '').toString();
+    final String addr = (c['address'] ?? '').toString();
+    final int stamps = (c['stamps'] as num?)?.toInt() ?? 0;
+    final int ordersCount = (c['orders_count'] as num?)?.toInt() ?? 0;
+    return Scaffold(
+      appBar: AppBar(title: const Text('ملف العميل')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(14, 14, 14, 28),
+        children: <Widget>[
+          CardBox(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text((c['name'] ?? 'عميل').toString(),
+                    style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w900, color: kNavy)),
+                const SizedBox(height: 6),
+                if (card.isNotEmpty)
+                  Text('كارت: $card', style: const TextStyle(fontSize: 13, color: kGrey)),
+                if (tier.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(color: kGold.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(20)),
+                    child: Text('فئة $tier', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: kNavy)),
+                  ),
+                ],
+                if (phone.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Row(
+                    children: <Widget>[
+                      const Icon(Icons.phone_outlined, size: 16, color: kGrey),
+                      const SizedBox(width: 6),
+                      Expanded(child: Text(phone, style: const TextStyle(fontSize: 14, color: kNavy))),
+                      IconButton(
+                        onPressed: () => callPhone(context, phone),
+                        icon: const Icon(Icons.call, size: 18, color: kGreen),
+                        tooltip: 'اتصال',
+                      ),
+                      IconButton(
+                        onPressed: () => whatsappPhone(context, phone),
+                        icon: const Icon(Icons.chat, size: 18, color: Color(0xFF25D366)),
+                        tooltip: 'واتساب',
+                      ),
+                    ],
+                  ),
+                ],
+                const Divider(height: 20),
+                Row(
+                  children: <Widget>[
+                    _stat('الطلبات', '$ordersCount'),
+                    _stat('الأختام', '$stamps'),
+                    _stat('إجمالي الشراء', moneyAr(c['spent'])),
+                  ],
+                ),
+                if (addr.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 10),
+                  Text('العنوان: $addr', style: const TextStyle(fontSize: 12.5, color: kNavy)),
+                ],
+                if (meds.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 6),
+                  Text('أدوية شهرية: $meds', style: const TextStyle(fontSize: 12.5, color: kNavy)),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+          const SectionTitle('آخر الطلبات'),
+          if (orders.isEmpty)
+            const CardBox(child: Text('مفيش طلبات لسه.', style: TextStyle(color: kGrey, fontSize: 13)))
+          else
+            ...orders.map((dynamic e) {
+              final Map<String, dynamic> o = (e as Map).cast<String, dynamic>();
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: CardBox(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    children: <Widget>[
+                      Text('#${o['order_number']}',
+                          style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: kNavy)),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text('${o['branch'] ?? ''} · ${orderTimeAr(o['created_at'])}',
+                            style: const TextStyle(fontSize: 12, color: kGrey)),
+                      ),
+                      Text(orderStatusAr((o['status'] ?? '').toString()),
+                          style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: orderStatusColor((o['status'] ?? '').toString()))),
+                      const SizedBox(width: 8),
+                      Text(moneyAr(o['total']), style: const TextStyle(fontSize: 12.5, color: kNavy)),
+                    ],
+                  ),
+                ),
+              );
+            }),
+          if (scripts.isNotEmpty) ...<Widget>[
+            const SizedBox(height: 16),
+            const SectionTitle('الروشتات'),
+            ...scripts.map((dynamic e) {
+              final Map<String, dynamic> p = (e as Map).cast<String, dynamic>();
+              return Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: CardBox(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(child: Text('روشتة ${orderTimeAr(p['created_at'])}', style: const TextStyle(fontSize: 12.5, color: kNavy))),
+                      Text((p['status'] ?? '').toString(), style: const TextStyle(fontSize: 12, color: kGrey)),
+                      if (p['quoted_total'] != null) ...<Widget>[
+                        const SizedBox(width: 8),
+                        Text(moneyAr(p['quoted_total']), style: const TextStyle(fontSize: 12.5, color: kNavy)),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            }),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _stat(String label, String value) => Expanded(
+        child: Column(
+          children: <Widget>[
+            Text(value, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w900, color: kNavy)),
+            const SizedBox(height: 2),
+            Text(label, style: const TextStyle(fontSize: 11, color: kGrey)),
+          ],
+        ),
       );
 }
