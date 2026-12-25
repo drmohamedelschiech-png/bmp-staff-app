@@ -1,0 +1,63 @@
+name: Build BMP Staff APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files if missing
+        run: |
+          if [ ! -d android ]; then
+            flutter create --platforms=android --org com.bmp.pharmacies --project-name bmp_staff_app .
+          fi
+
+      - name: Set launcher label
+        run: |
+          sed -i 's/android:label="[^"]*"/android:label="BMP Staff"/' android/app/src/main/AndroidManifest.xml
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Name the APK
+        run: cp build/app/outputs/flutter-apk/app-release.apk BMP-Staff-App.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: staff-build-${{ github.run_number }}
+          name: BMP Staff App - build ${{ github.run_number }}
+          files: BMP-Staff-App.apk
+          body: |
+            BMP Staff App - build ${{ github.run_number }}
+            Install: download BMP-Staff-App.apk below and open it on the phone.
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BMP-Staff-App-APK
+          path: BMP-Staff-App.apk
+          if-no-files-found: error
