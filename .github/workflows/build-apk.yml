@@ -67,7 +67,7 @@ jobs:
       - name: Add permissions to the release manifest
         run: |
           MAN=android/app/src/main/AndroidManifest.xml
-          for P in android.permission.INTERNET android.permission.ACCESS_FINE_LOCATION android.permission.ACCESS_COARSE_LOCATION android.permission.POST_NOTIFICATIONS android.permission.VIBRATE; do
+          for P in android.permission.INTERNET android.permission.ACCESS_FINE_LOCATION android.permission.ACCESS_COARSE_LOCATION android.permission.POST_NOTIFICATIONS android.permission.VIBRATE android.permission.CAMERA; do
             if ! grep -q "$P" "$MAN"; then
               sed -i "s|<application|<uses-permission android:name=\"$P\"/>\n    <application|" "$MAN"
             fi
